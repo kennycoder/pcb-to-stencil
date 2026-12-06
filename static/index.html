@@ -8,7 +8,7 @@
 </head>
 <body>
     <div class="container">
-        <h1>PCB to Stencil Converter by kennycoder</h1>
+        <h1>PCB to Stencil Converter by Nikolai Danylchyk</h1>
         <form action="/upload" method="post" enctype="multipart/form-data">
             <div class="form-group">
                 <label for="gerber">Solder Paste Gerber File (Required)</label>
@@ -23,22 +23,22 @@
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
                 <div class="form-group">
                     <label for="height">Stencil Height (mm)</label>
-                    <input type="number" id="height" name="height" value="0.16" step="0.01">
+                    <input type="number" id="height" name="height" value="0.16" step="0.01" min="0.01" max="50">
                 </div>
                 <div class="form-group">
                     <label for="dpi">DPI</label>
-                    <input type="number" id="dpi" name="dpi" value="1000" step="100">
+                    <input type="number" id="dpi" name="dpi" value="1000" step="100" min="50" max="2400">
                 </div>
             </div>
 
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
                 <div class="form-group">
                     <label for="wallHeight">Wall Height (mm)</label>
-                    <input type="number" id="wallHeight" name="wallHeight" value="2.0" step="0.1">
+                    <input type="number" id="wallHeight" name="wallHeight" value="2.0" step="0.1" min="0.01" max="50">
                 </div>
                 <div class="form-group">
                     <label for="wallThickness">Wall Thickness (mm)</label>
-                    <input type="number" id="wallThickness" name="wallThickness" value="1.0" step="0.1">
+                    <input type="number" id="wallThickness" name="wallThickness" value="1.0" step="0.1" min="0.01" max="50">
                 </div>
             </div>
 
@@ -52,10 +52,19 @@
     </div>
 
     <script>
+        const loadingEl = document.getElementById('loading');
+        const submitBtn = document.getElementById('submit-btn');
+
         document.querySelector('form').addEventListener('submit', function() {
-            document.getElementById('loading').style.display = 'block';
-            document.getElementById('submit-btn').disabled = true;
-            document.getElementById('submit-btn').innerText = 'Converting...';
+            loadingEl.style.display = 'block';
+            submitBtn.disabled = true;
+            submitBtn.innerText = 'Converting...';
+        });
+
+        window.addEventListener('pageshow', function() {
+            loadingEl.style.display = 'none';
+            submitBtn.disabled = false;
+            submitBtn.innerText = 'Convert to STL';
         });
     </script>
 </body>

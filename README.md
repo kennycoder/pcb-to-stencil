@@ -15,22 +15,23 @@ A Go tool to convert Gerber files (specifically solder paste layers) into 3D pri
 Run the tool using `go run`:
 
 ```bash
-go run main.go gerber.go [options] <path_to_gerber_file> [optional_board_outline_file]
+go run . [options] <path_to_gerber_file> [optional_board_outline_file]
 ```
 
 ### Options
 
-- `--height`: Stencil height in mm (default: 0.16mm).
-- `--wall-height`: Wall height mm (default: 2.0mm).
-- `--wall-thickness`: Wall thickness in mm (default: 1mm).
-- `--keep-png`: Save the intermediate PNG image used for mesh generation (useful for debugging).
+- `-height`: Stencil height in mm (default: 0.16).
+- `-wall-height`: Wall height in mm (default: 2.0).
+- `-wall-thickness`: Wall thickness in mm (default: 1.0).
+- `-dpi`: Rendering resolution in DPI, 50–2400 (default: 1000; lower = smaller file, rougher curves).
+- `-keep-png`: Save the intermediate PNG image used for mesh generation (useful for debugging).
 - `-server`: Start the web interface server.
 - `-port`: Port to run the server on (default: 8080).
 
 ### Example
 
 ```bash
-go run main.go gerber.go -height=0.16 -keep-png my_board_paste_top.gbr my_board_outline.gbr
+go run . -height=0.16 -keep-png my_board_paste_top.gbr my_board_outline.gbr
 ```
 
 This will generate `my_board_paste_top.stl` in the same directory.
@@ -40,7 +41,7 @@ This will generate `my_board_paste_top.stl` in the same directory.
 To start the web interface:
 
 ```bash
-go run main.go gerber.go -server
+go run . -server
 ```
 
 Then open `http://localhost:8080` in your browser. You can upload files and configure settings via the UI.

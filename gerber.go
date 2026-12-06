@@ -3,11 +3,10 @@ package main
 import (
 	"bufio"
 	"image"
-	"image/color"
-	"image/draw"
 	"math"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -17,7 +16,13 @@ const (
 	ApertureCircle  = "C"
 	ApertureRect    = "R"
 	ApertureObround = "O"
-	// Add macros later if needed
+)
+
+// Package-level compiled regexes for Gerber parsing
+var (
+	reCoord = regexp.MustCompile(`([XYDIJ])([\d\.\-\+]+)`)
+	reAD    = regexp.MustCompile(`%ADD(\d+)([A-Za-z0-9_.\-$]+),?([\d\.\-\+X]+)?\*%`)
+	reFS    = regexp.MustCompile(`%FSLAX(\d)(\d)Y(\d)(\d)\*%`)
 )
 
 type Aperture struct {
@@ -26,8 +31,10 @@ type Aperture struct {
 }
 
 type MacroPrimitive struct {
-	Code      int
-	Modifiers []string // Store as strings to handle $1, $2, expressions like $1+$1
+	Code      int      // >0 for Gerber primitives; -1 for variable assignment ($N=expr)
+	VarNum    int      // Target variable index when Code == -1
+	Expr      string   // RHS expression when Code == -1
+	Modifiers []string // Expressions for primitive parameters
 }
 
 type Macro struct {
@@ -36,18 +43,21 @@ type Macro struct {
 }
 
 type GerberState struct {
-	Apertures        map[int]Aperture
-	Macros           map[string]Macro
-	CurrentAperture  int
-	X, Y             float64 // Current coordinates in mm
-	FormatX, FormatY struct {
+	Apertures       map[int]Aperture
+	Macros          map[string]Macro
+	CurrentAperture int
+	X, Y            float64 // Current coordinates in file units
+	FormatX         struct {
+		Integer, Decimal int
+	}
+	FormatY struct {
 		Integer, Decimal int
 	}
 	Units string // "MM" or "IN"
 }
 
 type GerberCommand struct {
-	Type string // "D01", "D02", "D03", "AD", "FS", etc.
+	Type string // "DRAW", "MOVE", "FLASH", "APERTURE", "G01", "G02", "G03", "G36", "G37"
 	X, Y *float64
 	I, J *float64
 	D    *int
@@ -63,12 +73,20 @@ func NewGerberFile() *GerberFile {
 		State: GerberState{
 			Apertures: make(map[int]Aperture),
 			Macros:    make(map[string]Macro),
-			Units:     "MM", // Default, usually set by MO
+			Units:     "MM", // Default, usually set by %MO
 		},
 	}
 }
 
-// ParseGerber parses a simple RS-274X file
+// unitScale returns the multiplier to convert file units to millimeters.
+func (gf *GerberFile) unitScale() float64 {
+	if gf.State.Units == "IN" {
+		return 25.4
+	}
+	return 1.0
+}
+
+// ParseGerber parses an RS-274X Gerber file.
 func ParseGerber(filename string) (*GerberFile, error) {
 	file, err := os.Open(filename)
 	if err != nil {
@@ -78,13 +96,11 @@ func ParseGerber(filename string) (*GerberFile, error) {
 
 	gf := NewGerberFile()
 	scanner := bufio.NewScanner(file)
+	// Support long lines (e.g. dense region outlines or single-line macros) up to 4 MB.
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
-	// Regex for coordinates: X123Y456D01
-	reCoord := regexp.MustCompile(`([XYDIJ])([\d\.\-]+)`)
-	// Regex for Aperture Definition: %ADD10C,0.5*% or %ADD10RoundRect,0.25X-0.75X...*%
-	reAD := regexp.MustCompile(`%ADD(\d+)([A-Za-z0-9_]+),?([\d\.\-X]+)?\*%`)
-	// Regex for Format Spec: %FSLAX24Y24*%
-	reFS := regexp.MustCompile(`%FSLAX(\d)(\d)Y(\d)(\d)\*%`)
+	// Modal D-code state (D01=DRAW, D02=MOVE). Default to MOVE until D01 is seen.
+	lastModalD := 2
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -92,7 +108,7 @@ func ParseGerber(filename string) (*GerberFile, error) {
 			continue
 		}
 
-		// Handle Parameters
+		// Handle Extended Parameters (%...%)
 		if strings.HasPrefix(line, "%") {
 			if strings.HasPrefix(line, "%FS") {
 				matches := reFS.FindStringSubmatch(line)
@@ -118,56 +134,7 @@ func ParseGerber(filename string) (*GerberFile, error) {
 					gf.State.Apertures[dCode] = Aperture{Type: apType, Modifiers: mods}
 				}
 			} else if strings.HasPrefix(line, "%AM") {
-				// Parse Macro
-				name := strings.TrimPrefix(line, "%AM")
-				name = strings.TrimSuffix(name, "*")
-
-				var primitives []MacroPrimitive
-
-				for scanner.Scan() {
-					mLine := strings.TrimSpace(scanner.Text())
-					// Skip comment lines (start with "0 ")
-					if strings.HasPrefix(mLine, "0 ") {
-						continue
-					}
-					// Skip empty lines
-					if mLine == "" {
-						continue
-					}
-					
-					// Check if this line ends the macro definition
-					// Standard allows ending with *% at end of last primitive OR a separate line with %
-					trimmedLine := strings.TrimSpace(mLine)
-					if trimmedLine == "%" {
-						break
-					}
-					
-					endsWithPercent := strings.HasSuffix(mLine, "*%")
-					
-					// Remove trailing *% or just *
-					mLine = strings.TrimSuffix(mLine, "*%")
-					mLine = strings.TrimSuffix(mLine, "*")
-					
-					// Parse primitive
-					parts := strings.Split(mLine, ",")
-					if len(parts) > 0 && parts[0] != "" {
-						code, err := strconv.Atoi(parts[0])
-						if err == nil && code > 0 {
-							// Store modifiers as strings to handle $1, $2, expressions
-							var mods []string
-							for _, p := range parts[1:] {
-								mods = append(mods, strings.TrimSpace(p))
-							}
-							primitives = append(primitives, MacroPrimitive{Code: code, Modifiers: mods})
-						}
-					}
-					
-					// If line ended with *%, macro definition is complete
-					if endsWithPercent {
-						break
-					}
-				}
-				gf.State.Macros[name] = Macro{Name: name, Primitives: primitives}
+				gf.parseMacro(line, scanner)
 			} else if strings.HasPrefix(line, "%MO") {
 				if strings.Contains(line, "IN") {
 					gf.State.Units = "IN"
@@ -178,8 +145,7 @@ func ParseGerber(filename string) (*GerberFile, error) {
 			continue
 		}
 
-		// Handle Standard Commands
-		// Split by *
+		// Handle Standard Commands split by '*'
 		parts := strings.Split(line, "*")
 		for _, part := range parts {
 			part = strings.TrimSpace(part)
@@ -187,24 +153,40 @@ func ParseGerber(filename string) (*GerberFile, error) {
 				continue
 			}
 
-			// Check for G-codes
-			if strings.HasPrefix(part, "G") {
-				if part == "G01" {
-					// Linear interpolation (default)
-					gf.Commands = append(gf.Commands, GerberCommand{Type: "G01"})
-				} else if part == "G02" {
-					// Clockwise circular interpolation
-					gf.Commands = append(gf.Commands, GerberCommand{Type: "G02"})
-				} else if part == "G03" {
-					// Counter-clockwise circular interpolation
-					gf.Commands = append(gf.Commands, GerberCommand{Type: "G03"})
-				}
+			// Ignore G04 comments
+			if strings.HasPrefix(part, "G04") {
 				continue
 			}
 
-			// Handle Aperture Selection (e.g., D10*)
+			// Handle G-codes (may be standalone or prefixing a coordinate block like G01X10Y20D01)
+			if strings.HasPrefix(part, "G") && len(part) >= 3 {
+				gCode := part[:3]
+				switch gCode {
+				case "G01", "G02", "G03", "G36", "G37":
+					gf.Commands = append(gf.Commands, GerberCommand{Type: gCode})
+					part = strings.TrimSpace(part[3:])
+					if part == "" {
+						continue
+					}
+				case "G54":
+					// Legacy aperture select prefix (e.g. G54D10)
+					part = strings.TrimSpace(part[3:])
+					if part == "" {
+						continue
+					}
+				default:
+					// Other G-codes (G70, G71, G74, G75, etc.)
+					if gCode == "G70" {
+						gf.State.Units = "IN"
+					} else if gCode == "G71" {
+						gf.State.Units = "MM"
+					}
+					continue
+				}
+			}
+
+			// Handle Aperture Selection (e.g. D10*)
 			if strings.HasPrefix(part, "D") && len(part) >= 2 {
-				// Likely D10, D11 etc.
 				dCode, err := strconv.Atoi(part[1:])
 				if err == nil && dCode >= 10 {
 					gf.Commands = append(gf.Commands, GerberCommand{Type: "APERTURE", D: &dCode})
@@ -212,11 +194,11 @@ func ParseGerber(filename string) (*GerberFile, error) {
 				}
 			}
 
-			// Handle Coordinates and Draw/Flash commands
-			// X...Y...D01*
+			// Handle Coordinates and Draw/Move/Flash commands (e.g. X100Y200D01*)
 			matches := reCoord.FindAllStringSubmatch(part, -1)
 			if len(matches) > 0 {
-				cmd := GerberCommand{Type: "MOVE"}
+				cmd := GerberCommand{}
+				hasExplicitD := false
 				for _, m := range matches {
 					valStr := m[2]
 
@@ -237,21 +219,122 @@ func ParseGerber(filename string) (*GerberFile, error) {
 						val, _ := strconv.ParseFloat(valStr, 64)
 						d := int(val)
 						cmd.D = &d
-						if d == 1 {
+						hasExplicitD = true
+						switch d {
+						case 1:
 							cmd.Type = "DRAW"
-						} else if d == 2 {
+							lastModalD = 1
+						case 2:
 							cmd.Type = "MOVE"
-						} else if d == 3 {
+							lastModalD = 2
+						case 3:
 							cmd.Type = "FLASH"
 						}
 					}
 				}
-				gf.Commands = append(gf.Commands, cmd)
+				if !hasExplicitD {
+					if lastModalD == 1 {
+						cmd.Type = "DRAW"
+					} else {
+						cmd.Type = "MOVE"
+					}
+				}
+				if cmd.Type != "" {
+					gf.Commands = append(gf.Commands, cmd)
+				}
 			}
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
 	return gf, nil
+}
+
+// parseMacro parses a multi-line or single-line %AM...*% aperture macro definition.
+func (gf *GerberFile) parseMacro(firstLine string, scanner *bufio.Scanner) {
+	rest := strings.TrimPrefix(firstLine, "%AM")
+	var name string
+	var pendingLines []string
+
+	endsOnFirstLine := strings.HasSuffix(rest, "%")
+	if idx := strings.Index(rest, "*"); idx != -1 {
+		name = strings.TrimSpace(rest[:idx])
+		afterStar := strings.TrimSpace(rest[idx+1:])
+		if afterStar != "" && afterStar != "%" {
+			pendingLines = append(pendingLines, afterStar)
+		}
+	} else {
+		name = strings.TrimSpace(strings.TrimSuffix(rest, "%"))
+	}
+
+	var primitives []MacroPrimitive
+	parseMacroChunk := func(chunk string) bool {
+		chunk = strings.TrimSpace(chunk)
+		if chunk == "" {
+			return false
+		}
+		if chunk == "%" {
+			return true
+		}
+		endsWithPercent := strings.HasSuffix(chunk, "%")
+		chunk = strings.TrimSuffix(chunk, "%")
+
+		for _, stmt := range strings.Split(chunk, "*") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" || strings.HasPrefix(stmt, "0 ") || stmt == "0" {
+				continue
+			}
+			// Variable assignment: $N=expr
+			if strings.HasPrefix(stmt, "$") {
+				if eqIdx := strings.Index(stmt, "="); eqIdx > 1 {
+					varNum, err := strconv.Atoi(strings.TrimSpace(stmt[1:eqIdx]))
+					if err == nil && varNum > 0 {
+						primitives = append(primitives, MacroPrimitive{
+							Code:   -1,
+							VarNum: varNum,
+							Expr:   strings.TrimSpace(stmt[eqIdx+1:]),
+						})
+					}
+				}
+				continue
+			}
+
+			parts := strings.Split(stmt, ",")
+			if len(parts) > 0 && parts[0] != "" {
+				code, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+				if err == nil && code > 0 {
+					mods := make([]string, 0, len(parts)-1)
+					for _, p := range parts[1:] {
+						mods = append(mods, strings.TrimSpace(p))
+					}
+					primitives = append(primitives, MacroPrimitive{Code: code, Modifiers: mods})
+				}
+			}
+		}
+		return endsWithPercent
+	}
+
+	done := false
+	for _, pl := range pendingLines {
+		if parseMacroChunk(pl) {
+			done = true
+			break
+		}
+	}
+	if endsOnFirstLine {
+		done = true
+	}
+
+	for !done && scanner.Scan() {
+		if parseMacroChunk(scanner.Text()) {
+			break
+		}
+	}
+
+	gf.State.Macros[name] = Macro{Name: name, Primitives: primitives}
 }
 
 func (gf *GerberFile) parseCoordinate(valStr string, fmtSpec struct{ Integer, Decimal int }) float64 {
@@ -264,46 +347,143 @@ func (gf *GerberFile) parseCoordinate(valStr string, fmtSpec struct{ Integer, De
 	return val / divisor
 }
 
-// evaluateMacroExpression evaluates a macro expression like "$1", "$1+$1", "0.5", etc.
-// with variable substitution from aperture modifiers
-func evaluateMacroExpression(expr string, params []float64) float64 {
-	expr = strings.TrimSpace(expr)
-	
-	// Handle simple addition (e.g., "$1+$1")
-	if strings.Contains(expr, "+") {
-		parts := strings.Split(expr, "+")
-		result := 0.0
-		for _, part := range parts {
-			result += evaluateMacroExpression(strings.TrimSpace(part), params)
-		}
-		return result
+// macroExprParser implements a recursive-descent parser for RS-274X macro arithmetic:
+// supports +, -, unary +/-, x/X/*, /, parentheses, $N variables, and float literals.
+type macroExprParser struct {
+	s    string
+	pos  int
+	vars map[int]float64
+}
+
+func (p *macroExprParser) skipSpaces() {
+	for p.pos < len(p.s) && (p.s[p.pos] == ' ' || p.s[p.pos] == '\t') {
+		p.pos++
 	}
-	
-	// Handle simple subtraction (e.g., "$1-$2")
-	if strings.Contains(expr, "-") && !strings.HasPrefix(expr, "-") {
-		parts := strings.Split(expr, "-")
-		if len(parts) == 2 {
-			left := evaluateMacroExpression(strings.TrimSpace(parts[0]), params)
-			right := evaluateMacroExpression(strings.TrimSpace(parts[1]), params)
-			return left - right
+}
+
+func (p *macroExprParser) parseExpr() float64 {
+	val := p.parseTerm()
+	for {
+		p.skipSpaces()
+		if p.pos >= len(p.s) {
+			break
+		}
+		op := p.s[p.pos]
+		if op == '+' {
+			p.pos++
+			val += p.parseTerm()
+		} else if op == '-' {
+			p.pos++
+			val -= p.parseTerm()
+		} else {
+			break
 		}
 	}
-	
-	// Handle variable substitution (e.g., "$1", "$2")
-	if strings.HasPrefix(expr, "$") {
-		varNum, err := strconv.Atoi(expr[1:])
-		if err == nil && varNum > 0 && varNum <= len(params) {
-			return params[varNum-1]
-		}
-		return 0.0
-	}
-	
-	// Handle literal numbers
-	val, _ := strconv.ParseFloat(expr, 64)
 	return val
 }
 
-// rotatePoint rotates a point (x, y) around the origin by angleDegrees
+func (p *macroExprParser) parseTerm() float64 {
+	val := p.parseUnary()
+	for {
+		p.skipSpaces()
+		if p.pos >= len(p.s) {
+			break
+		}
+		op := p.s[p.pos]
+		if op == 'x' || op == 'X' || op == '*' {
+			p.pos++
+			val *= p.parseUnary()
+		} else if op == '/' {
+			p.pos++
+			rhs := p.parseUnary()
+			if rhs != 0 {
+				val /= rhs
+			} else {
+				val = 0
+			}
+		} else {
+			break
+		}
+	}
+	return val
+}
+
+func (p *macroExprParser) parseUnary() float64 {
+	p.skipSpaces()
+	if p.pos < len(p.s) {
+		if p.s[p.pos] == '+' {
+			p.pos++
+			return p.parseUnary()
+		}
+		if p.s[p.pos] == '-' {
+			p.pos++
+			return -p.parseUnary()
+		}
+	}
+	return p.parsePrimary()
+}
+
+func (p *macroExprParser) parsePrimary() float64 {
+	p.skipSpaces()
+	if p.pos >= len(p.s) {
+		return 0
+	}
+
+	if p.s[p.pos] == '(' {
+		p.pos++
+		val := p.parseExpr()
+		p.skipSpaces()
+		if p.pos < len(p.s) && p.s[p.pos] == ')' {
+			p.pos++
+		}
+		return val
+	}
+
+	if p.s[p.pos] == '$' {
+		p.pos++
+		start := p.pos
+		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			p.pos++
+		}
+		varNum, err := strconv.Atoi(p.s[start:p.pos])
+		if err == nil {
+			return p.vars[varNum]
+		}
+		return 0
+	}
+
+	start := p.pos
+	hasDot := false
+	for p.pos < len(p.s) {
+		ch := p.s[p.pos]
+		if ch >= '0' && ch <= '9' {
+			p.pos++
+		} else if ch == '.' && !hasDot {
+			hasDot = true
+			p.pos++
+		} else {
+			break
+		}
+	}
+	val, _ := strconv.ParseFloat(p.s[start:p.pos], 64)
+	return val
+}
+
+// evaluateMacroExpression evaluates a macro expression using the provided parameter slice ($1..$N).
+func evaluateMacroExpression(expr string, params []float64) float64 {
+	vars := make(map[int]float64, len(params))
+	for i, v := range params {
+		vars[i+1] = v
+	}
+	return evaluateMacroExpressionWithVars(expr, vars)
+}
+
+func evaluateMacroExpressionWithVars(expr string, vars map[int]float64) float64 {
+	p := &macroExprParser{s: strings.TrimSpace(expr), vars: vars}
+	return p.parseExpr()
+}
+
+// rotatePoint rotates a point (x, y) around the origin by angleDegrees (CCW).
 func rotatePoint(x, y, angleDegrees float64) (float64, float64) {
 	if angleDegrees == 0 {
 		return x, y
@@ -314,109 +494,39 @@ func rotatePoint(x, y, angleDegrees float64) (float64, float64) {
 	return x*cosA - y*sinA, x*sinA + y*cosA
 }
 
+// Bounds represents a 2D bounding box, always in millimeters.
 type Bounds struct {
 	MinX, MinY, MaxX, MaxY float64
 }
 
+// CalculateBounds returns the bounding box of all geometry in millimeters.
 func (gf *GerberFile) CalculateBounds() Bounds {
-	minX, minY := 1e9, 1e9
-	maxX, maxY := -1e9, -1e9
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+
+	scale := gf.unitScale()
 
 	updateBounds := func(x, y float64) {
-		if x < minX {
-			minX = x
+		xm := x * scale
+		ym := y * scale
+		if xm < minX {
+			minX = xm
 		}
-		if y < minY {
-			minY = y
+		if ym < minY {
+			minY = ym
 		}
-		if x > maxX {
-			maxX = x
+		if xm > maxX {
+			maxX = xm
 		}
-		if y > maxY {
-			maxY = y
+		if ym > maxY {
+			maxY = ym
 		}
 	}
 
 	curX, curY := 0.0, 0.0
-	for _, cmd := range gf.Commands {
-		prevX, prevY := curX, curY
-		if cmd.X != nil {
-			curX = *cmd.X
-		}
-		if cmd.Y != nil {
-			curY = *cmd.Y
-		}
-
-		if cmd.Type == "FLASH" {
-			updateBounds(curX, curY)
-		} else if cmd.Type == "DRAW" {
-			updateBounds(prevX, prevY)
-			updateBounds(curX, curY)
-		}
-	}
-
-	if minX == 1e9 {
-		// No drawing commands found, default to 0,0
-		minX, minY = 0, 0
-		maxX, maxY = 10, 10 // Arbitrary small size
-	}
-
-	// Add some padding
-	padding := 2.0 // mm
-	minX -= padding
-	minY -= padding
-	maxX += padding
-	maxY += padding
-
-	return Bounds{MinX: minX, MinY: minY, MaxX: maxX, MaxY: maxY}
-}
-
-// Render generates an image from the parsed Gerber commands
-func (gf *GerberFile) Render(dpi float64, bounds *Bounds) image.Image {
-	var b Bounds
-	if bounds != nil {
-		b = *bounds
-	} else {
-		b = gf.CalculateBounds()
-	}
-
-	widthMM := b.MaxX - b.MinX
-	heightMM := b.MaxY - b.MinY
-
-	var scale float64
-	if gf.State.Units == "IN" {
-		scale = dpi
-	} else {
-		scale = dpi / 25.4
-	}
-
-	imgWidth := int(widthMM * scale)
-	imgHeight := int(heightMM * scale)
-
-	img := image.NewRGBA(image.Rect(0, 0, imgWidth, imgHeight))
-
-	// Fill black (stencil material)
-	draw.Draw(img, img.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
-
-	// White for holes
-	white := &image.Uniform{color.White}
-
-	// Helper to convert mm to pixels
-	toPix := func(x, y float64) (int, int) {
-		px := int((x - b.MinX) * scale)
-		py := int((heightMM - (y - b.MinY)) * scale) // Flip Y for image coords
-		return px, py
-	}
-
-	curX, curY := 0.0, 0.0
-	curDCode := 0
-	interpolationMode := "G01" // Default linear
+	interpolationMode := "G01"
 
 	for _, cmd := range gf.Commands {
-		if cmd.Type == "APERTURE" {
-			curDCode = *cmd.D
-			continue
-		}
 		if cmd.Type == "G01" || cmd.Type == "G02" || cmd.Type == "G03" {
 			interpolationMode = cmd.Type
 			continue
@@ -430,26 +540,202 @@ func (gf *GerberFile) Render(dpi float64, bounds *Bounds) image.Image {
 			curY = *cmd.Y
 		}
 
+		switch cmd.Type {
+		case "FLASH":
+			updateBounds(curX, curY)
+		case "DRAW":
+			updateBounds(prevX, prevY)
+			updateBounds(curX, curY)
+			if interpolationMode == "G02" || interpolationMode == "G03" {
+				// Sample arc so curved bulges are included in bounds
+				iVal, jVal := 0.0, 0.0
+				if cmd.I != nil {
+					iVal = *cmd.I
+				}
+				if cmd.J != nil {
+					jVal = *cmd.J
+				}
+				cx, cy := prevX+iVal, prevY+jVal
+				radius := math.Hypot(iVal, jVal)
+				startA, endA := arcAngles(prevX, prevY, curX, curY, cx, cy, interpolationMode)
+				const samples = 32
+				for s := 1; s < samples; s++ {
+					t := float64(s) / float64(samples)
+					a := startA + t*(endA-startA)
+					updateBounds(cx+radius*math.Cos(a), cy+radius*math.Sin(a))
+				}
+			}
+		}
+	}
+
+	if math.IsInf(minX, 1) {
+		minX, minY = 0, 0
+		maxX, maxY = 10, 10
+	}
+
+	// Add 2mm padding
+	const paddingMM = 2.0
+	minX -= paddingMM
+	minY -= paddingMM
+	maxX += paddingMM
+	maxY += paddingMM
+
+	return Bounds{MinX: minX, MinY: minY, MaxX: maxX, MaxY: maxY}
+}
+
+func arcAngles(prevX, prevY, curX, curY, centerX, centerY float64, mode string) (float64, float64) {
+	startAngle := math.Atan2(prevY-centerY, prevX-centerX)
+	endAngle := math.Atan2(curY-centerY, curX-centerX)
+
+	if mode == "G03" { // CCW
+		if endAngle <= startAngle {
+			endAngle += 2 * math.Pi
+		}
+	} else { // G02 CW
+		if startAngle <= endAngle {
+			startAngle += 2 * math.Pi
+		}
+	}
+	return startAngle, endAngle
+}
+
+// Render rasterizes the parsed Gerber commands into a grayscale image
+// (0 = solid stencil material, 255 = aperture/cutout hole).
+// bounds, if non-nil, must be in millimeters.
+func (gf *GerberFile) Render(dpi float64, bounds *Bounds) *image.Gray {
+	var b Bounds
+	if bounds != nil {
+		b = *bounds
+	} else {
+		b = gf.CalculateBounds()
+	}
+
+	widthMM := b.MaxX - b.MinX
+	heightMM := b.MaxY - b.MinY
+
+	pixelPerMM := dpi / 25.4
+	unitToMM := gf.unitScale()
+	apScale := unitToMM * pixelPerMM // Converts file units directly to pixels
+
+	imgWidth := int(math.Ceil(widthMM * pixelPerMM))
+	imgHeight := int(math.Ceil(heightMM * pixelPerMM))
+	if imgWidth < 1 {
+		imgWidth = 1
+	}
+	if imgHeight < 1 {
+		imgHeight = 1
+	}
+
+	// image.NewGray initializes all pixels to 0 (black = stencil material).
+	img := image.NewGray(image.Rect(0, 0, imgWidth, imgHeight))
+
+	// Convert Gerber coordinates (in file units) to pixel coordinates.
+	// Note: Y is flipped so the raster image is right-side-up when inspected as PNG.
+	// See GenerateMeshFromImages for how this relates to STL orientation.
+	toPix := func(x, y float64) (int, int) {
+		xm := x * unitToMM
+		ym := y * unitToMM
+		px := int(math.Round((xm - b.MinX) * pixelPerMM))
+		py := int(math.Round((heightMM - (ym - b.MinY)) * pixelPerMM))
+		return px, py
+	}
+
+	curX, curY := 0.0, 0.0
+	curDCode := 0
+	interpolationMode := "G01"
+	inRegion := false
+	var regionContour [][2]int
+
+	flushRegionContour := func() {
+		if len(regionContour) >= 3 {
+			drawFilledPolygon(img, regionContour)
+		}
+		regionContour = regionContour[:0]
+	}
+
+	for _, cmd := range gf.Commands {
+		switch cmd.Type {
+		case "APERTURE":
+			curDCode = *cmd.D
+			continue
+		case "G01", "G02", "G03":
+			interpolationMode = cmd.Type
+			continue
+		case "G36":
+			inRegion = true
+			regionContour = regionContour[:0]
+			continue
+		case "G37":
+			flushRegionContour()
+			inRegion = false
+			continue
+		}
+
+		prevX, prevY := curX, curY
+		if cmd.X != nil {
+			curX = *cmd.X
+		}
+		if cmd.Y != nil {
+			curY = *cmd.Y
+		}
+
+		if inRegion {
+			switch cmd.Type {
+			case "MOVE":
+				flushRegionContour()
+				px, py := toPix(curX, curY)
+				regionContour = append(regionContour, [2]int{px, py})
+			case "DRAW":
+				if len(regionContour) == 0 {
+					px, py := toPix(prevX, prevY)
+					regionContour = append(regionContour, [2]int{px, py})
+				}
+				if interpolationMode == "G01" {
+					px, py := toPix(curX, curY)
+					regionContour = append(regionContour, [2]int{px, py})
+				} else {
+					iVal, jVal := 0.0, 0.0
+					if cmd.I != nil {
+						iVal = *cmd.I
+					}
+					if cmd.J != nil {
+						jVal = *cmd.J
+					}
+					centerX := prevX + iVal
+					centerY := prevY + jVal
+					radius := math.Hypot(iVal, jVal)
+					startAngle, endAngle := arcAngles(prevX, prevY, curX, curY, centerX, centerY, interpolationMode)
+					arcLen := math.Abs(endAngle-startAngle) * radius
+					steps := int(arcLen * apScale * 2)
+					if steps < 10 {
+						steps = 10
+					}
+					for s := 1; s <= steps; s++ {
+						t := float64(s) / float64(steps)
+						angle := startAngle + t*(endAngle-startAngle)
+						px, py := toPix(centerX+radius*math.Cos(angle), centerY+radius*math.Sin(angle))
+						regionContour = append(regionContour, [2]int{px, py})
+					}
+				}
+			}
+			continue
+		}
+
 		if cmd.Type == "FLASH" {
-			// Draw Aperture at curX, curY
 			ap, ok := gf.State.Apertures[curDCode]
 			if ok {
 				cx, cy := toPix(curX, curY)
-				gf.drawAperture(img, cx, cy, ap, scale, white)
+				gf.drawAperture(img, cx, cy, ap, apScale)
 			}
 		} else if cmd.Type == "DRAW" {
 			ap, ok := gf.State.Apertures[curDCode]
 			if ok {
 				if interpolationMode == "G01" {
-					// Linear
 					x1, y1 := toPix(prevX, prevY)
 					x2, y2 := toPix(curX, curY)
-					gf.drawLine(img, x1, y1, x2, y2, ap, scale, white)
+					gf.drawLine(img, x1, y1, x2, y2, ap, apScale)
 				} else {
-					// Circular Interpolation (G02/G03)
-					// I and J are offsets from start point (prevX, prevY) to center
-					iVal := 0.0
-					jVal := 0.0
+					iVal, jVal := 0.0, 0.0
 					if cmd.I != nil {
 						iVal = *cmd.I
 					}
@@ -459,25 +745,11 @@ func (gf *GerberFile) Render(dpi float64, bounds *Bounds) image.Image {
 
 					centerX := prevX + iVal
 					centerY := prevY + jVal
+					radius := math.Hypot(iVal, jVal)
+					startAngle, endAngle := arcAngles(prevX, prevY, curX, curY, centerX, centerY, interpolationMode)
 
-					radius := math.Sqrt(iVal*iVal + jVal*jVal)
-					startAngle := math.Atan2(prevY-centerY, prevX-centerX)
-					endAngle := math.Atan2(curY-centerY, curX-centerX)
-
-					// Adjust angles for G02 (CW) vs G03 (CCW)
-					if interpolationMode == "G03" { // CCW
-						if endAngle <= startAngle {
-							endAngle += 2 * math.Pi
-						}
-					} else { // G02 CW
-						if startAngle <= endAngle {
-							startAngle += 2 * math.Pi
-						}
-					}
-
-					// Arc length approximation
 					arcLen := math.Abs(endAngle-startAngle) * radius
-					steps := int(arcLen * scale * 2) // 2x pixel density for smoothness
+					steps := int(arcLen * apScale * 2)
 					if steps < 10 {
 						steps = 10
 					}
@@ -489,7 +761,7 @@ func (gf *GerberFile) Render(dpi float64, bounds *Bounds) image.Image {
 						py := centerY + radius*math.Sin(angle)
 
 						ix, iy := toPix(px, py)
-						gf.drawAperture(img, ix, iy, ap, scale, white)
+						gf.drawAperture(img, ix, iy, ap, apScale)
 					}
 				}
 			}
@@ -499,233 +771,247 @@ func (gf *GerberFile) Render(dpi float64, bounds *Bounds) image.Image {
 	return img
 }
 
-func (gf *GerberFile) drawAperture(img *image.RGBA, x, y int, ap Aperture, scale float64, c image.Image) {
+func (gf *GerberFile) drawAperture(img *image.Gray, x, y int, ap Aperture, scale float64) {
 	switch ap.Type {
-	case ApertureCircle: // C
-		// Modifiers[0] is diameter
+	case ApertureCircle:
 		if len(ap.Modifiers) > 0 {
-			radius := int((ap.Modifiers[0] * scale) / 2)
+			radius := int(math.Round((ap.Modifiers[0] * scale) / 2))
 			drawCircle(img, x, y, radius)
 		}
 		return
-	case ApertureRect: // R
-		// Modifiers[0] is width, [1] is height
+	case ApertureRect:
 		if len(ap.Modifiers) >= 2 {
-			w := int(ap.Modifiers[0] * scale)
-			h := int(ap.Modifiers[1] * scale)
-			r := image.Rect(x-w/2, y-h/2, x+w/2, y+h/2)
-			draw.Draw(img, r, c, image.Point{}, draw.Src)
+			w := int(math.Round(ap.Modifiers[0] * scale))
+			h := int(math.Round(ap.Modifiers[1] * scale))
+			drawRect(img, x-w/2, y-h/2, x-w/2+w, y-h/2+h)
 		}
 		return
-	case ApertureObround: // O
-		// Modifiers[0] is width, [1] is height
+	case ApertureObround:
 		if len(ap.Modifiers) >= 2 {
-			w := int(ap.Modifiers[0] * scale)
-			h := int(ap.Modifiers[1] * scale)
-			// Draw Obround
-			// If w > h: Horizontal Pill. Central Rect is (w-h) x h. Two circles of dia h.
-			// If h > w: Vertical Pill. Central Rect is w x (h-w). Two circles of dia w.
-			// If w == h: Circle dia w.
-
-			drawObround := func(target *image.RGBA, x, y, w, h int, color image.Image) {
-				if w == h {
-					radius := w / 2
-					drawCircle(target, x, y, radius)
-					return
-				}
-
-				if w > h {
-					// Horizontal
-					rectW := w - h
-					if rectW < 0 { rectW = 0 } // Should be impossible if w > h
-					
-					// Center Rect
-					r := image.Rect(x-rectW/2, y-h/2, x+rectW/2, y+h/2)
-					draw.Draw(target, r, color, image.Point{}, draw.Src)
-					
-					// Left Circle
-					drawCircle(target, x-rectW/2, y, h/2)
-					// Right Circle
-					drawCircle(target, x+rectW/2, y, h/2)
-				} else {
-					// Vertical
-					rectH := h - w
-					if rectH < 0 { rectH = 0 }
-					
-					// Center Rect
-					r := image.Rect(x-w/2, y-rectH/2, x+w/2, y+rectH/2)
-					draw.Draw(target, r, color, image.Point{}, draw.Src)
-					
-					// Top Circle (Y decreases upwards in image coords usually, but here we treat y as center)
-                    // Note: In our coordinate system, y is center.
-					drawCircle(target, x, y-rectH/2, w/2)
-					// Bottom Circle
-					drawCircle(target, x, y+rectH/2, w/2)
-				}
+			w := int(math.Round(ap.Modifiers[0] * scale))
+			h := int(math.Round(ap.Modifiers[1] * scale))
+			if w == h {
+				drawCircle(img, x, y, w/2)
+			} else if w > h {
+				rectW := w - h
+				drawRect(img, x-rectW/2, y-h/2, x-rectW/2+rectW, y-h/2+h)
+				drawCircle(img, x-rectW/2, y, h/2)
+				drawCircle(img, x+rectW/2, y, h/2)
+			} else {
+				rectH := h - w
+				drawRect(img, x-w/2, y-rectH/2, x-w/2+w, y-rectH/2+rectH)
+				drawCircle(img, x, y-rectH/2, w/2)
+				drawCircle(img, x, y+rectH/2, w/2)
 			}
-			drawObround(img, x, y, w, h, c)
 		}
 		return
 	}
 
 	// Check for Macros
 	if macro, ok := gf.State.Macros[ap.Type]; ok {
+		vars := make(map[int]float64, len(ap.Modifiers))
+		for i, v := range ap.Modifiers {
+			vars[i+1] = v
+		}
+
 		for _, prim := range macro.Primitives {
+			if prim.Code == -1 {
+				vars[prim.VarNum] = evaluateMacroExpressionWithVars(prim.Expr, vars)
+				continue
+			}
+
 			switch prim.Code {
-			case 1: // Circle
-				// Mods: Exposure, Diameter, CenterX, CenterY
+			case 1: // Circle: Exposure, Diameter, CenterX, CenterY [, Rotation]
 				if len(prim.Modifiers) >= 4 {
-					exposure := evaluateMacroExpression(prim.Modifiers[0], ap.Modifiers)
+					exposure := evaluateMacroExpressionWithVars(prim.Modifiers[0], vars)
 					if exposure == 0 {
 						break
 					}
-					dia := evaluateMacroExpression(prim.Modifiers[1], ap.Modifiers)
-					cx := evaluateMacroExpression(prim.Modifiers[2], ap.Modifiers)
-					cy := evaluateMacroExpression(prim.Modifiers[3], ap.Modifiers)
+					dia := evaluateMacroExpressionWithVars(prim.Modifiers[1], vars)
+					cx := evaluateMacroExpressionWithVars(prim.Modifiers[2], vars)
+					cy := evaluateMacroExpressionWithVars(prim.Modifiers[3], vars)
+					if len(prim.Modifiers) >= 5 {
+						rot := evaluateMacroExpressionWithVars(prim.Modifiers[4], vars)
+						cx, cy = rotatePoint(cx, cy, rot)
+					}
 
-					px := int(cx * scale)
-					py := int(cy * scale)
-
-					radius := int((dia * scale) / 2)
+					px := int(math.Round(cx * scale))
+					py := int(math.Round(cy * scale))
+					radius := int(math.Round((dia * scale) / 2))
 					drawCircle(img, x+px, y-py, radius)
 				}
-			case 4: // Outline (Polygon)
-				// Mods: Exposure, NumVertices, X1, Y1, ..., Xn, Yn, Rotation
+			case 4: // Outline (Polygon): Exposure, NumVertices (N), X0, Y0, ..., XN, YN, Rotation
+				// Per RS-274X, there are N+1 coordinate pairs (closing point repeats start point).
 				if len(prim.Modifiers) >= 3 {
-					exposure := evaluateMacroExpression(prim.Modifiers[0], ap.Modifiers)
+					exposure := evaluateMacroExpressionWithVars(prim.Modifiers[0], vars)
 					if exposure == 0 {
-						// Skip if exposure is off
 						break
 					}
-					numVertices := int(evaluateMacroExpression(prim.Modifiers[1], ap.Modifiers))
-					// Need at least numVertices * 2 coordinates + rotation
-					if len(prim.Modifiers) >= 2+numVertices*2+1 {
-						rotation := evaluateMacroExpression(prim.Modifiers[2+numVertices*2], ap.Modifiers)
-						
-						// Extract vertices
-						vertices := make([][2]int, numVertices)
-						for i := 0; i < numVertices; i++ {
-							vx := evaluateMacroExpression(prim.Modifiers[2+i*2], ap.Modifiers)
-							vy := evaluateMacroExpression(prim.Modifiers[2+i*2+1], ap.Modifiers)
-							
-							// Apply rotation
-							vx, vy = rotatePoint(vx, vy, rotation)
-							
-							px := int(vx * scale)
-							py := int(vy * scale)
-							
-							vertices[i] = [2]int{x + px, y - py}
+					n := int(evaluateMacroExpressionWithVars(prim.Modifiers[1], vars))
+					if n < 2 {
+						break
+					}
+
+					numPoints := n + 1
+					var rotation float64
+					if len(prim.Modifiers) >= 2+numPoints*2+1 {
+						rotation = evaluateMacroExpressionWithVars(prim.Modifiers[2+numPoints*2], vars)
+					} else if len(prim.Modifiers) >= 2+numPoints*2 {
+						rotation = 0
+					} else if len(prim.Modifiers) >= 2+n*2+1 {
+						// Fallback for non-compliant macros that omit the closing point
+						numPoints = n
+						rotation = evaluateMacroExpressionWithVars(prim.Modifiers[2+n*2], vars)
+					} else {
+						break
+					}
+
+					vertices := make([][2]int, numPoints)
+					for i := 0; i < numPoints; i++ {
+						vx := evaluateMacroExpressionWithVars(prim.Modifiers[2+i*2], vars)
+						vy := evaluateMacroExpressionWithVars(prim.Modifiers[2+i*2+1], vars)
+						vx, vy = rotatePoint(vx, vy, rotation)
+						vertices[i] = [2]int{
+							x + int(math.Round(vx*scale)),
+							y - int(math.Round(vy*scale)),
 						}
-						
-						// Draw filled polygon using scanline algorithm
-						drawFilledPolygon(img, vertices, c)
 					}
+					drawFilledPolygon(img, vertices)
 				}
-			case 20: // Vector Line
-				// Mods: Exposure, Width, StartX, StartY, EndX, EndY, Rotation
+			case 20: // Vector Line: Exposure, Width, StartX, StartY, EndX, EndY, Rotation
 				if len(prim.Modifiers) >= 7 {
-					exposure := evaluateMacroExpression(prim.Modifiers[0], ap.Modifiers)
+					exposure := evaluateMacroExpressionWithVars(prim.Modifiers[0], vars)
 					if exposure == 0 {
-						// Skip if exposure is off
 						break
 					}
-					width := evaluateMacroExpression(prim.Modifiers[1], ap.Modifiers)
-					startX := evaluateMacroExpression(prim.Modifiers[2], ap.Modifiers)
-					startY := evaluateMacroExpression(prim.Modifiers[3], ap.Modifiers)
-					endX := evaluateMacroExpression(prim.Modifiers[4], ap.Modifiers)
-					endY := evaluateMacroExpression(prim.Modifiers[5], ap.Modifiers)
-					rotation := evaluateMacroExpression(prim.Modifiers[6], ap.Modifiers)
-					
-					// Apply rotation to start and end points
+					width := evaluateMacroExpressionWithVars(prim.Modifiers[1], vars)
+					startX := evaluateMacroExpressionWithVars(prim.Modifiers[2], vars)
+					startY := evaluateMacroExpressionWithVars(prim.Modifiers[3], vars)
+					endX := evaluateMacroExpressionWithVars(prim.Modifiers[4], vars)
+					endY := evaluateMacroExpressionWithVars(prim.Modifiers[5], vars)
+					rotation := evaluateMacroExpressionWithVars(prim.Modifiers[6], vars)
+
 					startX, startY = rotatePoint(startX, startY, rotation)
 					endX, endY = rotatePoint(endX, endY, rotation)
-					
-					// Calculate the rectangle representing the line
-					// The line goes from (startX, startY) to (endX, endY) with width
+
 					dx := endX - startX
 					dy := endY - startY
-					length := math.Sqrt(dx*dx + dy*dy)
-					
+					length := math.Hypot(dx, dy)
+
 					if length > 0 {
-						// Perpendicular vector for width
 						perpX := -dy / length * width / 2
 						perpY := dx / length * width / 2
-						
-						// Four corners of the rectangle
+
 						vertices := [][2]int{
-							{x + int((startX-perpX)*scale), y - int((startY-perpY)*scale)},
-							{x + int((startX+perpX)*scale), y - int((startY+perpY)*scale)},
-							{x + int((endX+perpX)*scale), y - int((endY+perpY)*scale)},
-							{x + int((endX-perpX)*scale), y - int((endY-perpY)*scale)},
+							{x + int(math.Round((startX-perpX)*scale)), y - int(math.Round((startY-perpY)*scale))},
+							{x + int(math.Round((startX+perpX)*scale)), y - int(math.Round((startY+perpY)*scale))},
+							{x + int(math.Round((endX+perpX)*scale)), y - int(math.Round((endY+perpY)*scale))},
+							{x + int(math.Round((endX-perpX)*scale)), y - int(math.Round((endY-perpY)*scale))},
 						}
-						
-						drawFilledPolygon(img, vertices, c)
+						drawFilledPolygon(img, vertices)
 					}
 				}
-			case 21: // Center Line (Rect)
-				// Mods: Exposure, Width, Height, CenterX, CenterY, Rotation
+			case 21: // Center Line (Rect): Exposure, Width, Height, CenterX, CenterY, Rotation
 				if len(prim.Modifiers) >= 6 {
-					exposure := evaluateMacroExpression(prim.Modifiers[0], ap.Modifiers)
+					exposure := evaluateMacroExpressionWithVars(prim.Modifiers[0], vars)
 					if exposure == 0 {
 						break
 					}
-					width := evaluateMacroExpression(prim.Modifiers[1], ap.Modifiers)
-					height := evaluateMacroExpression(prim.Modifiers[2], ap.Modifiers)
-					cx := evaluateMacroExpression(prim.Modifiers[3], ap.Modifiers)
-					cy := evaluateMacroExpression(prim.Modifiers[4], ap.Modifiers)
-					rot := evaluateMacroExpression(prim.Modifiers[5], ap.Modifiers)
+					width := evaluateMacroExpressionWithVars(prim.Modifiers[1], vars)
+					height := evaluateMacroExpressionWithVars(prim.Modifiers[2], vars)
+					cx := evaluateMacroExpressionWithVars(prim.Modifiers[3], vars)
+					cy := evaluateMacroExpressionWithVars(prim.Modifiers[4], vars)
+					rot := evaluateMacroExpressionWithVars(prim.Modifiers[5], vars)
 
-					// Calculate the four corners of the rectangle (centered at origin)
 					halfW := width / 2
 					halfH := height / 2
-					
-					// Four corners before rotation
-					corners := [][2]float64{
+					corners := [4][2]float64{
 						{-halfW, -halfH},
 						{halfW, -halfH},
 						{halfW, halfH},
 						{-halfW, halfH},
 					}
-					
-					// Apply rotation and translation
+
 					vertices := make([][2]int, 4)
 					for i, corner := range corners {
-						// Rotate around origin
 						rx, ry := rotatePoint(corner[0], corner[1], rot)
-						// Translate to center position
 						rx += cx
 						ry += cy
-						// Convert to pixels
-						px := int(rx * scale)
-						py := int(ry * scale)
-						vertices[i] = [2]int{x + px, y - py}
+						vertices[i] = [2]int{
+							x + int(math.Round(rx*scale)),
+							y - int(math.Round(ry*scale)),
+						}
 					}
-					
-					// Draw as polygon
-					drawFilledPolygon(img, vertices, c)
+					drawFilledPolygon(img, vertices)
 				}
 			}
 		}
 	}
 }
 
-func drawCircle(img *image.RGBA, x0, y0, r int) {
-	// Simple Bresenham or scanline
-	for y := -r; y <= r; y++ {
-		for x := -r; x <= r; x++ {
-			if x*x+y*y <= r*r {
-				img.Set(x0+x, y0+y, color.White)
-			}
+func drawRect(img *image.Gray, x0, y0, x1, y1 int) {
+	b := img.Bounds()
+	if x0 < b.Min.X {
+		x0 = b.Min.X
+	}
+	if y0 < b.Min.Y {
+		y0 = b.Min.Y
+	}
+	if x1 > b.Max.X {
+		x1 = b.Max.X
+	}
+	if y1 > b.Max.Y {
+		y1 = b.Max.Y
+	}
+	for y := y0; y < y1; y++ {
+		rowOffset := (y - b.Min.Y) * img.Stride
+		for x := x0; x < x1; x++ {
+			img.Pix[rowOffset+(x-b.Min.X)] = 255
 		}
 	}
 }
 
-func drawFilledPolygon(img *image.RGBA, vertices [][2]int, c image.Image) {
+func drawCircle(img *image.Gray, x0, y0, r int) {
+	b := img.Bounds()
+	if r <= 0 {
+		if x0 >= b.Min.X && x0 < b.Max.X && y0 >= b.Min.Y && y0 < b.Max.Y {
+			img.Pix[(y0-b.Min.Y)*img.Stride+(x0-b.Min.X)] = 255
+		}
+		return
+	}
+	r2 := r * r
+	yMin := y0 - r
+	yMax := y0 + r
+	if yMin < b.Min.Y {
+		yMin = b.Min.Y
+	}
+	if yMax >= b.Max.Y {
+		yMax = b.Max.Y - 1
+	}
+	for py := yMin; py <= yMax; py++ {
+		dy := py - y0
+		dxMax := int(math.Sqrt(float64(r2 - dy*dy)))
+		xMin := x0 - dxMax
+		xMax := x0 + dxMax
+		if xMin < b.Min.X {
+			xMin = b.Min.X
+		}
+		if xMax >= b.Max.X {
+			xMax = b.Max.X - 1
+		}
+		rowOffset := (py - b.Min.Y) * img.Stride
+		for px := xMin; px <= xMax; px++ {
+			img.Pix[rowOffset+(px-b.Min.X)] = 255
+		}
+	}
+}
+
+func drawFilledPolygon(img *image.Gray, vertices [][2]int) {
 	if len(vertices) < 3 {
 		return
 	}
 
-	// Find bounding box
+	b := img.Bounds()
 	minY, maxY := vertices[0][1], vertices[0][1]
 	for _, v := range vertices {
 		if v[1] < minY {
@@ -735,68 +1021,62 @@ func drawFilledPolygon(img *image.RGBA, vertices [][2]int, c image.Image) {
 			maxY = v[1]
 		}
 	}
+	if minY < b.Min.Y {
+		minY = b.Min.Y
+	}
+	if maxY >= b.Max.Y {
+		maxY = b.Max.Y - 1
+	}
 
-	// Scanline fill algorithm
+	var intersections []int
 	for y := minY; y <= maxY; y++ {
-		// Find intersections with polygon edges
-		var intersections []int
+		intersections = intersections[:0]
 
 		for i := 0; i < len(vertices); i++ {
 			j := (i + 1) % len(vertices)
 			y1, y2 := vertices[i][1], vertices[j][1]
 			x1, x2 := vertices[i][0], vertices[j][0]
 
-			// Check if scanline intersects this edge
 			if (y1 <= y && y < y2) || (y2 <= y && y < y1) {
-				// Calculate x intersection
 				x := x1 + (y-y1)*(x2-x1)/(y2-y1)
 				intersections = append(intersections, x)
 			}
 		}
 
-		// Sort intersections
-		for i := 0; i < len(intersections)-1; i++ {
-			for j := i + 1; j < len(intersections); j++ {
-				if intersections[i] > intersections[j] {
-					intersections[i], intersections[j] = intersections[j], intersections[i]
-				}
-			}
-		}
+		sort.Ints(intersections)
 
-		// Fill between pairs of intersections
+		rowOffset := (y - b.Min.Y) * img.Stride
 		for i := 0; i < len(intersections)-1; i += 2 {
 			x1 := intersections[i]
 			x2 := intersections[i+1]
+			if x1 < b.Min.X {
+				x1 = b.Min.X
+			}
+			if x2 >= b.Max.X {
+				x2 = b.Max.X - 1
+			}
 			for x := x1; x <= x2; x++ {
-				if x >= 0 && x < img.Bounds().Max.X && y >= 0 && y < img.Bounds().Max.Y {
-					img.Set(x, y, color.White)
-				}
+				img.Pix[rowOffset+(x-b.Min.X)] = 255
 			}
 		}
 	}
 }
 
-func (gf *GerberFile) drawLine(img *image.RGBA, x1, y1, x2, y2 int, ap Aperture, scale float64, c image.Image) {
-	// Bresenham's line algorithm, but we need to stroke it with the aperture.
-	// For simplicity, if aperture is Circle, we draw a circle at each step (inefficient but works).
-	// If aperture is Rect, we draw rect at each step.
-
-	// Optimized: Just draw a thick line if it's a circle aperture
-
+func (gf *GerberFile) drawLine(img *image.Gray, x1, y1, x2, y2 int, ap Aperture, scale float64) {
 	dx := float64(x2 - x1)
 	dy := float64(y2 - y1)
-	dist := math.Sqrt(dx*dx + dy*dy)
-	steps := int(dist) // 1 pixel steps
+	dist := math.Hypot(dx, dy)
+	steps := int(math.Ceil(dist))
 
 	if steps == 0 {
-		gf.drawAperture(img, x1, y1, ap, scale, c)
+		gf.drawAperture(img, x1, y1, ap, scale)
 		return
 	}
 
 	for i := 0; i <= steps; i++ {
 		t := float64(i) / float64(steps)
-		x := int(float64(x1) + t*dx)
-		y := int(float64(y1) + t*dy)
-		gf.drawAperture(img, x, y, ap, scale, c)
+		x := int(math.Round(float64(x1) + t*dx))
+		y := int(math.Round(float64(y1) + t*dy))
+		gf.drawAperture(img, x, y, ap, scale)
 	}
 }
